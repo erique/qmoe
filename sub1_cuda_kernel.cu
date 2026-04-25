@@ -197,7 +197,7 @@ __global__ void Sub1MatVec(
     for (int i = 16; i > 0; i /= 2)
       res += __shfl_down_sync(0xffffffff, res, i);
     if (thread_in_warp == 0)
-      y[row] += __float2bfloat16(res);
+      y[row] = __float2bfloat16(__bfloat162float(y[row]) + res);
   }
 }
 
