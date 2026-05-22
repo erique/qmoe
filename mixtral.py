@@ -47,28 +47,57 @@ from quant import Quantizer
 # Lazy loading + ShardLoader (copied from switch.py; works for any HF model).
 # -----------------------------------------------------------------------------
 
+def _dequant_fp8_block(w_fp8, scale_inv, block=128):
+    """Block-wise fp8 dequantization (DeepSeek-V3 style):
+    bf16_weight[i,j] = fp8_weight[i,j].float() * scale_inv[i//block, j//block]
+    scale_inv shape: (ceil(out/block), ceil(in/block))."""
+    out, inp = w_fp8.shape
+    scale_full = scale_inv.repeat_interleave(block, 0).repeat_interleave(block, 1)
+    scale_full = scale_full[:out, :inp]
+    return (w_fp8.float() * scale_full).to(torch.bfloat16)
+
+
 class ShardLoader:
-    """Memory manager for lazily loading weights from HF safetensors shards."""
+    """Memory manager for lazily loading weights from HF safetensors shards.
+
+    Auto-dequantizes DeepSeek-V3 fp8 block-quantised weights on-the-fly when
+    a matching `.weight_scale_inv` tensor exists in the index. Non-fp8 tensors
+    pass through unchanged."""
 
     def __init__(self, index, max_shards=5):
         self.index = index                  # dict: tensor_name -> shard_file_path
         self.loaded = collections.OrderedDict()
         self.max_shards = max_shards
 
-    def get(self, name):
-        shard = self.index[name]
+    def _load_shard(self, shard):
+        from safetensors.torch import load_file
         if shard not in self.loaded:
-            from safetensors.torch import load_file
             self.loaded[shard] = load_file(shard)
             if len(self.loaded) > self.max_shards:
                 self.loaded.popitem(last=False)
-        return self.loaded[shard][name]
+        return self.loaded[shard]
+
+    def get(self, name, dev=None):
+        """Fetch tensor `name`. If it's an fp8 block-quantised weight, dequantise
+        to bf16 (on `dev` if provided, else on CPU). Non-fp8 tensors pass through."""
+        shard = self.index[name]
+        t = self._load_shard(shard)[name]
+        fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2) if hasattr(torch, 'float8_e4m3fn') else ()
+        if t.dtype in fp8_dtypes and name.endswith('.weight'):
+            scale_key = name[:-len('.weight')] + '.weight_scale_inv'
+            if scale_key in self.index:
+                scale = self._load_shard(self.index[scale_key])[scale_key]
+                if dev is not None:
+                    t = t.to(dev)
+                    scale = scale.to(dev)
+                t = _dequant_fp8_block(t, scale)
+        return t
 
     def load(self, module, root='', dev=None):
         sd = module.state_dict()
         for name in sd:
             key = (root + '.' + name) if root else name
-            sd[name] = self.get(key)
+            sd[name] = self.get(key, dev=dev)  # propagate dev so fp8 dequant runs on GPU
         module.load_state_dict(sd)
         if dev is not None:
             module.to(dev)
@@ -93,15 +122,54 @@ class LazyLinear(nn.Module):
         self.loader = loader
 
     def load(self, dev):
-        self.linear = nn.Linear(
-            self._in_features, self._out_features, self._bias,
-            dtype=self._dtype
-        )
-        self.loader.load(self.linear, root=self.name, dev=dev)
+        if hasattr(self, '_cached_weight'):
+            # Fast path: bypass nn.Linear's kaiming_uniform_ init (~30ms per call
+            # for 14M weights). Construct the module without running its
+            # __init__, then attach the cached tensor as a Parameter directly.
+            self.linear = nn.Linear.__new__(nn.Linear)
+            nn.Module.__init__(self.linear)
+            self.linear.in_features = self._in_features
+            self.linear.out_features = self._out_features
+            self.linear.weight = nn.Parameter(self._cached_weight.to(dev, non_blocking=True))
+            if self._bias and self._cached_bias is not None:
+                self.linear.bias = nn.Parameter(self._cached_bias.to(dev, non_blocking=True))
+            else:
+                self.linear.register_parameter('bias', None)
+        else:
+            self.linear = nn.Linear(
+                self._in_features, self._out_features, self._bias, dtype=self._dtype
+            )
+            self.loader.load(self.linear, root=self.name, dev=dev)
+
+    def cache_to_cpu(self, dev):
+        """One-time: fetch weights via loader (fp8 dequant on `dev`), snapshot to
+        CPU bf16. Subsequent .load(dev) copies from cache, skipping fp8 dequant.
+
+        Bypasses nn.Linear construction (which runs kaiming_uniform_ on 14M
+        elements — ~30ms per call on CPU); fetches tensors directly via
+        loader.get() and only materialises a real nn.Linear in .load()."""
+        if hasattr(self, '_cached_weight'):
+            return
+        w = self.loader.get(self.name + '.weight', dev=dev)
+        self._cached_weight = w.to(self._dtype).to('cpu', non_blocking=True).contiguous()
+        if self._bias:
+            try:
+                b = self.loader.get(self.name + '.bias', dev=dev)
+                self._cached_bias = b.to(self._dtype).to('cpu', non_blocking=True).contiguous()
+            except KeyError:
+                self._cached_bias = None
+        else:
+            self._cached_bias = None
 
     def free(self):
         if hasattr(self, 'linear'):
             del self.linear
+
+    def drop_cache(self):
+        if hasattr(self, '_cached_weight'):
+            del self._cached_weight
+        if hasattr(self, '_cached_bias'):
+            del self._cached_bias
 
     def forward(self, inp):
         return self.linear(inp)
